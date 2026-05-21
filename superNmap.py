@@ -64,9 +64,12 @@ def check_root():
 
 def parse_port_spec(spec):
     """
-    把 nmap 原生 port 語法展開成 sorted list
-    支援：22,80,100-200,443  /  0-65535  /  22  等
+    展開 port spec 成 sorted list。
+    支援：22 / 22,80,443 / 100-200 / 22,80,100-200,443
     """
+    if not spec or not spec.strip():
+        raise ValueError("port spec 不可為空")
+
     ports = set()
     for part in spec.split(","):
         part = part.strip()
@@ -74,9 +77,24 @@ def parse_port_spec(spec):
             continue
         if "-" in part:
             s, e = part.split("-", 1)
-            ports.update(range(int(s), int(e) + 1))
+            if not s.isdigit() or not e.isdigit():
+                raise ValueError(f"port range 格式錯誤：{part}")
+            start, end = int(s), int(e)
+            if start > end:
+                raise ValueError(f"起點不可大於終點：{part}")
+            if start < 0 or end > 65535:
+                raise ValueError(f"port 超出範圍 0-65535：{part}")
+            ports.update(range(start, end + 1))
         else:
-            ports.add(int(part))
+            if not part.isdigit():
+                raise ValueError(f"port 必須是數字：{part}")
+            port = int(part)
+            if port < 0 or port > 65535:
+                raise ValueError(f"port 超出範圍 0-65535：{port}")
+            ports.add(port)
+
+    if not ports:
+        raise ValueError("沒有有效 port 可掃描")
     return sorted(ports)
 
 
@@ -120,14 +138,20 @@ def extract_port_spec(nmap_args):
 
 def split_port_list(ports, n):
     """把 port list 切成 n 份，回傳 list of list"""
-    size   = max(1, len(ports) // n)
-    chunks = []
+    if n < 1:
+        raise ValueError("執行緒數量必須 >= 1")
+    if not ports:
+        raise ValueError("port list 不可為空")
+    n = min(n, len(ports))
+    base  = len(ports) // n
+    extra = len(ports) %  n
+    chunks, start = [], 0
     for i in range(n):
-        start = i * size
-        end   = start + size if i < n - 1 else len(ports)
+        end   = start + base + (1 if i < extra else 0)
         chunk = ports[start:end]
         if chunk:
             chunks.append(chunk)
+        start = end
     return chunks
 
 
@@ -181,36 +205,44 @@ def render_table(num_threads):
     return lines
 
 
-def refresh_display(num_threads, stop_event):
+def refresh_display(num_threads, stop_event, header_text=""):
     line_count = num_threads + 4
 
-    # Windows：啟用 VTP 後，ANSI 跟 Linux 一樣可以用
     if sys.platform == "win32":
-        import ctypes
-        k32     = ctypes.windll.kernel32
-        handle  = k32.GetStdHandle(-11)
-        k32.SetConsoleMode(handle, 0x0001 | 0x0004)  # PROCESSED_OUTPUT | VTP
+        # Windows：cls 清整個畫面後重印，避免所有游標計算問題
+        def redraw():
+            os.system("cls")
+            if header_text:
+                sys.stdout.write(header_text)
+            for line in render_table(num_threads):
+                sys.stdout.write(f"{line}\n")
+            sys.stdout.flush()
 
-    def draw(lines):
-        sys.stdout.write("\033[J")           # 清除游標以下
-        for line in lines:
-            sys.stdout.write(f"\033[2K{line}\n")
-        sys.stdout.flush()
+        redraw()
+        while not stop_event.is_set():
+            time.sleep(0.5)
+            redraw()
+        redraw()
 
-    def move_up(n):
-        sys.stdout.write(f"\033[{n}A")
-        sys.stdout.flush()
+    else:
+        # Linux / macOS：ANSI 游標移動
+        def draw(lines):
+            sys.stdout.write("\033[J")
+            for line in lines:
+                sys.stdout.write(f"\033[2K{line}\n")
+            sys.stdout.flush()
 
-    draw(render_table(num_threads))
+        def move_up(n):
+            sys.stdout.write(f"\033[{n}A")
+            sys.stdout.flush()
 
-    while not stop_event.is_set():
-        time.sleep(0.5)
+        draw(render_table(num_threads))
+        while not stop_event.is_set():
+            time.sleep(0.5)
+            move_up(line_count)
+            draw(render_table(num_threads))
         move_up(line_count)
         draw(render_table(num_threads))
-
-    # 最後刷新一次（全部完成狀態）
-    move_up(line_count)
-    draw(render_table(num_threads))
 
 
 # ── nmap 執行 ────────────────────────────────────────────────
@@ -273,23 +305,34 @@ def run_nmap(base_args, port_chunk, thread_id):
     return spec, stdout
 
 
-def parse_nmap_xml(xml_str):
+def parse_nmap_xml(xml_str, include_states=None):
+    """
+    解析 nmap XML，預設只回傳 open / open|filtered。
+    避免 closed / filtered 被誤算進結果。
+    """
+    if include_states is None:
+        include_states = {"open", "open|filtered"}
+
     found = []
     try:
         root = ET.fromstring(xml_str)
         for port_elem in root.findall(".//port"):
-            portid  = port_elem.get("portid")
-            proto   = port_elem.get("protocol")
-            state   = port_elem.find("state")
-            service = port_elem.find("service")
-            if state is not None:
-                found.append({
-                    "port":    portid,
-                    "proto":   proto,
-                    "state":   state.get("state"),
-                    "reason":  state.get("reason"),
-                    "service": service.get("name") if service is not None else "unknown",
-                })
+            portid      = port_elem.get("portid")
+            proto       = port_elem.get("protocol")
+            state_elem  = port_elem.find("state")
+            service_elem= port_elem.find("service")
+            if state_elem is None:
+                continue
+            state_val = state_elem.get("state")
+            if state_val not in include_states:
+                continue                          # 過濾 closed / filtered
+            found.append({
+                "port":    portid,
+                "proto":   proto,
+                "state":   state_val,
+                "reason":  state_elem.get("reason"),
+                "service": service_elem.get("name") if service_elem is not None else "unknown",
+            })
     except ET.ParseError:
         pass
     return found
@@ -354,6 +397,10 @@ Port 狀態：
         print(f"{RED}[!] -p 格式錯誤：{port_spec}{RESET}")
         sys.exit(1)
 
+    if args.t < 1:
+        print(f"{RED}[!] -t 必須 >= 1{RESET}")
+        sys.exit(1)
+
     num_threads = min(args.t, len(all_ports))
     chunks      = split_port_list(all_ports, num_threads)
     all_results = []
@@ -362,19 +409,23 @@ Port 狀態：
     # 初始化狀態
     for i, chunk in enumerate(chunks):
         thread_status[i] = {
-            "range": f"{chunk[0]}-{chunk[-1]}",
+            "range":  ports_to_spec(chunk),
             "status": "waiting", "found": 0, "start": None, "end": None,
         }
 
-    print(f"{CYAN}{BOLD}{BANNER}{RESET}")
-    print(f"  目標指令 : {BOLD}{' '.join(base_args)}{RESET}")
-    print(f"  Port 指定: {port_spec}  ({len(all_ports)} ports)")
-    print(f"  執行緒   : {num_threads} 段同時掃描")
-    print(f"  開始時間 : {start_time.strftime('%H:%M:%S')}")
+    header_text = (
+        f"{CYAN}{BOLD}{BANNER}{RESET}\n"
+        f"  目標指令 : {BOLD}{' '.join(base_args)}{RESET}\n"
+        f"  Port 指定: {port_spec}  ({len(all_ports)} ports)\n"
+        f"  執行緒   : {num_threads} 段同時掃描\n"
+        f"  開始時間 : {start_time.strftime('%H:%M:%S')}\n"
+    )
+    sys.stdout.write(header_text)
+    sys.stdout.flush()
 
     stop_event     = threading.Event()
     display_thread = threading.Thread(
-        target=refresh_display, args=(num_threads, stop_event), daemon=True
+        target=refresh_display, args=(num_threads, stop_event, header_text), daemon=True
     )
     display_thread.start()
 
@@ -383,9 +434,18 @@ Port 狀態：
             executor.submit(run_nmap, base_args, chunk, i): i
             for i, chunk in enumerate(chunks)
         }
+        errors = []
         for future in concurrent.futures.as_completed(futures):
-            _, xml_output = future.result()
-            all_results.extend(parse_nmap_xml(xml_output))
+            try:
+                _, xml_output = future.result()
+                all_results.extend(parse_nmap_xml(xml_output))
+            except RuntimeError as e:
+                errors.append(str(e))
+
+        if errors:
+            print(f"\n{RED}[!] 部分執行緒發生錯誤：{RESET}")
+            for err in errors:
+                print(f"  {err}\n")
 
     stop_event.set()
     display_thread.join()

@@ -22,7 +22,7 @@ BANNER = r"""
  ___) | |_| | |_) |  __/ |     | |\  | | | | | | (_| | |_) |
 |____/ \__,_| .__/ \___|_|     |_| \_|_| |_| |_|\__,_| .__/
             |_|                                        |_|
-
+  多執行緒 nmap 掃描器
 """
 
 RESET  = "\033[0m"
@@ -184,14 +184,22 @@ def render_table(num_threads):
 def refresh_display(num_threads, stop_event):
     line_count = num_threads + 4
 
+    # Windows：啟用 VTP 後，ANSI 跟 Linux 一樣可以用
+    if sys.platform == "win32":
+        import ctypes
+        k32     = ctypes.windll.kernel32
+        handle  = k32.GetStdHandle(-11)
+        k32.SetConsoleMode(handle, 0x0001 | 0x0004)  # PROCESSED_OUTPUT | VTP
+
     def draw(lines):
-        sys.stdout.write("\033[J")
+        sys.stdout.write("\033[J")           # 清除游標以下
         for line in lines:
             sys.stdout.write(f"\033[2K{line}\n")
         sys.stdout.flush()
 
     def move_up(n):
         sys.stdout.write(f"\033[{n}A")
+        sys.stdout.flush()
 
     draw(render_table(num_threads))
 
@@ -200,6 +208,7 @@ def refresh_display(num_threads, stop_event):
         move_up(line_count)
         draw(render_table(num_threads))
 
+    # 最後刷新一次（全部完成狀態）
     move_up(line_count)
     draw(render_table(num_threads))
 
@@ -221,20 +230,35 @@ def run_nmap(base_args, port_chunk, thread_id):
         }
 
     cmd  = base_args + ["--stats-every", "2s", "-p", spec, "-oX", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        encoding="utf-8",
+        errors="replace",
+    )
 
     def read_stderr():
-        for line in proc.stderr:
-            m = re.search(r"About ([\d.]+)% done", line)
-            if m:
-                with status_lock:
-                    thread_status[thread_id]["progress"] = float(m.group(1))
+        try:
+            # iter(..., '') 遇到 EOF 自動停止，不會碰到已關閉的 pipe
+            for line in iter(proc.stderr.readline, ""):
+                m = re.search(r"About ([\d.]+)% done", line)
+                if m:
+                    with status_lock:
+                        thread_status[thread_id]["progress"] = float(m.group(1))
+        except (ValueError, OSError):
+            pass  # pipe 已關閉，安全忽略
 
     t = threading.Thread(target=read_stderr, daemon=True)
     t.start()
 
-    stdout, _ = proc.communicate()
-    t.join()
+    # 手動讀 stdout，不用 communicate()，避免提早關閉 stderr pipe
+    stdout = proc.stdout.read()
+    proc.stdout.close()
+    proc.wait()
+    t.join(timeout=3)
 
     ports = parse_nmap_xml(stdout)
 

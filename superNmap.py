@@ -1,3 +1,4 @@
+#  uv run .\superNmap.py -t 150 --only-open --nmap -p- -sU -sT -T4 --datadir C:\Users\user\Documents\nmap_mavlink --script C:\Users\user\Documents\nmap_mavlink\mavlink-detect.nse 192.168.0.100
 import subprocess
 import concurrent.futures
 import xml.etree.ElementTree as ET

@@ -20,20 +20,33 @@ from rich import box
 console = Console()
 
 BANNER = r"""
- ____                           _   _
-/ ___| _   _ _ __   ___ _ __   | \ | |_ __ ___   __ _ _ __
-\___ \| | | | '_ \ / _ \ '__|  |  \| | '_ ` _ \ / _` | '_ \
- ___) | |_| | |_) |  __/ |     | |\  | | | | | | (_| | |_) |
-|____/ \__,_| .__/ \___|_|     |_| \_|_| |_| |_|\__,_| .__/
-            |_|                                      |_|
-
+                                                                       
+ ▄▄▄▄▄▄▄                               ▄▄▄    ▄▄▄                      
+█████▀▀▀                               ████▄  ███                      
+ ▀████▄  ██ ██ ████▄ ▄█▀█▄ ████▄       ███▀██▄███ ███▄███▄  ▀▀█▄ ████▄ 
+   ▀████ ██ ██ ██ ██ ██▄█▀ ██ ▀▀ ▀▀▀▀▀ ███  ▀████ ██ ██ ██ ▄█▀██ ██ ██ 
+███████▀ ▀██▀█ ████▀ ▀█▄▄▄ ██          ███    ███ ██ ██ ██ ▀█▄██ ████▀ 
+               ██                                                ██    
+               ▀▀                                                ▀▀    
 """
+
 
 PORT_MIN, PORT_MAX = 0, 65535
 NMAP_FULL = (1, 65535)          # nmap 的 -p- 代表 1-65535
 
-status_lock   = threading.Lock()
-thread_status = {}
+status_lock        = threading.Lock()
+thread_status      = {}
+_active_procs      = []
+_active_procs_lock = threading.Lock()
+
+
+def _kill_all_procs():
+    with _active_procs_lock:
+        for proc in list(_active_procs):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
 
 class PortSpecError(ValueError):
@@ -425,6 +438,8 @@ def _run_with_pty(cmd, thread_id):
     master, slave = pty.openpty()
     proc = subprocess.Popen(cmd, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
+    with _active_procs_lock:
+        _active_procs.append(proc)
 
     buf = ""
     try:
@@ -453,6 +468,11 @@ def _run_with_pty(cmd, thread_id):
             os.close(master)
         except OSError:
             pass
+        with _active_procs_lock:
+            try:
+                _active_procs.remove(proc)
+            except ValueError:
+                pass
     proc.wait()
 
 
@@ -468,6 +488,8 @@ def _run_with_pipe(cmd, thread_id):
         encoding="utf-8",
         errors="replace",
     )
+    with _active_procs_lock:
+        _active_procs.append(proc)
     try:
         for line in iter(proc.stdout.readline, ""):
             _update_progress(thread_id, line)
@@ -478,6 +500,11 @@ def _run_with_pipe(cmd, thread_id):
             proc.stdout.close()
         except OSError:
             pass
+        with _active_procs_lock:
+            try:
+                _active_procs.remove(proc)
+            except ValueError:
+                pass
     proc.wait()
 
 
@@ -672,20 +699,35 @@ Port 狀態：
         console.print(f"  [yellow]· {w}[/]")
     console.print()
 
-    errors = []
-    with Live(StatusDisplay(num_threads, start_time), console=console,
-              refresh_per_second=8, transient=False):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = {
-                executor.submit(run_nmap, base_args, chunk, i, proto, include_states): i
-                for i, chunk in enumerate(chunks)
-            }
-            for future in concurrent.futures.as_completed(futures):
+    errors      = []
+    interrupted = False
+    try:
+        with Live(StatusDisplay(num_threads, start_time), console=console,
+                  refresh_per_second=8, transient=False):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
+                futures = {
+                    executor.submit(run_nmap, base_args, chunk, i, proto, include_states): i
+                    for i, chunk in enumerate(chunks)
+                }
                 try:
-                    _, xml_output = future.result()
-                    all_results.extend(parse_nmap_xml(xml_output, include_states))
-                except Exception as e:
-                    errors.append(str(e))
+                    for future in concurrent.futures.as_completed(futures):
+                        try:
+                            _, xml_output = future.result()
+                            all_results.extend(parse_nmap_xml(xml_output, include_states))
+                        except Exception as e:
+                            errors.append(str(e))
+                except KeyboardInterrupt:
+                    interrupted = True
+                    _kill_all_procs()
+                    for f in futures:
+                        f.cancel()
+    except KeyboardInterrupt:
+        interrupted = True
+        _kill_all_procs()
+
+    if interrupted:
+        console.print("\n[yellow][!] 掃描已被使用者中斷[/]")
+        sys.exit(0)
 
     if errors:
         console.print("\n[red][!] 部分執行緒發生錯誤：[/]")

@@ -266,7 +266,7 @@ def _effective_pct(info):
     if s == "done":
         return 100.0
     if s == "running":
-        return float(info.get("progress", 0))
+        return min(99.0, float(info.get("progress", 0)))
     return 0.0
 
 
@@ -337,11 +337,51 @@ def build_thread_table(rows, caption=None):
     return table
 
 
+def build_thread_table_with_done(active_rows, done_rows, caption=None):
+    """active 執行緒完整列 + 底部 done 折疊摘要列"""
+    table = Table(
+        box=box.ROUNDED,
+        border_style="cyan",
+        header_style="bold cyan",
+        expand=False,
+        pad_edge=False,
+        caption=caption,
+        caption_style="dim",
+    )
+    table.add_column("執行緒", width=6)
+    table.add_column("Port 區段", width=18, no_wrap=True)
+    table.add_column("進度", width=18)
+    table.add_column("找到", justify="right", width=4)
+    table.add_column("耗時", justify="right", width=6)
+
+    for tid, info in active_rows:
+        if info.get("end") and info.get("start"):
+            elapsed = f"{int((info['end'] - info['start']).total_seconds())}s"
+        elif info.get("start"):
+            elapsed = f"{int((datetime.now() - info['start']).total_seconds())}s"
+        else:
+            elapsed = ""
+        state, found = _state_and_found(info)
+        table.add_row(f"T{tid + 1}", info["range"], state, found, elapsed)
+
+    if done_rows:
+        done_found = sum(i.get("found", 0) for _, i in done_rows)
+        table.add_row(
+            f"✅ ×{len(done_rows)}",
+            "",
+            Text("全部完成", style="bold green"),
+            str(done_found),
+            "",
+        )
+
+    return table
+
+
 def build_display(num_threads, start_time):
     """
-    自適應顯示：摘要永遠顯示；逐執行緒列表會依終端機高度自動裁切，
-    超出時優先顯示「進行中」的執行緒，其餘以 caption 標註數量，
-    這樣執行緒再多也不會被 rich 直接截斷或省略。
+    自適應顯示：摘要永遠顯示。
+    active（running/waiting/error）執行緒全部顯示，超出版面才截斷並加 caption。
+    done 執行緒永遠折疊成一列摘要，不佔用 active 的版面。
     """
     with status_lock:
         rows = [(tid, dict(thread_status[tid]))
@@ -351,19 +391,22 @@ def build_display(num_threads, start_time):
     elapsed_s = (datetime.now() - start_time).total_seconds()
     summary   = build_summary(snapshot, num_threads, elapsed_s)
 
-    # 預留：摘要(1) + 表頭/上下框(3) + 安全邊界(3)
-    term_h   = console.size.height or 24
-    max_rows = max(1, term_h - 7)
+    active_rows = [(tid, info) for tid, info in rows if info["status"] in ("running", "waiting", "error")]
+    done_rows   = [(tid, info) for tid, info in rows if info["status"] == "done"]
 
-    if len(rows) <= max_rows:
-        table = build_thread_table(rows)
+    # 預留：摘要(1) + 表頭/上下框(3) + done 摘要列(1) + 安全邊界(3)
+    term_h     = console.size.height or 24
+    max_active = max(1, term_h - 8)
+
+    if len(active_rows) <= max_active:
+        shown_active  = active_rows
+        hidden_active = 0
     else:
-        order = {"running": 0, "waiting": 1, "error": 2, "done": 3}
-        prioritized = sorted(rows, key=lambda x: (order.get(x[1]["status"], 9), x[0]))
-        shown = sorted(prioritized[:max_rows], key=lambda x: x[0])
-        hidden = len(rows) - len(shown)
-        cap = f"… 另 {hidden} 個執行緒（整體狀況見上方總進度）" if hidden else None
-        table = build_thread_table(shown, caption=cap)
+        shown_active  = active_rows[:max_active]
+        hidden_active = len(active_rows) - max_active
+
+    cap   = f"… 另 {hidden_active} 個執行中執行緒" if hidden_active else None
+    table = build_thread_table_with_done(shown_active, done_rows, caption=cap)
 
     return Group(summary, table)
 
@@ -733,6 +776,13 @@ Port 狀態：
         console.print("\n[red][!] 部分執行緒發生錯誤：[/]")
         for err in errors:
             console.print(f"  {err}")
+
+    # 靜態完整執行緒摘要（T1 → Tn 順序，不受 Live 最後一幀影響）
+    with status_lock:
+        final_rows = [(tid, dict(thread_status[tid]))
+                      for tid in range(num_threads) if tid in thread_status]
+    console.rule("[bold cyan]執行緒摘要", style="cyan")
+    console.print(build_thread_table(final_rows))
 
     elapsed = datetime.now() - start_time
     all_results.sort(key=lambda x: int(x["port"]))
